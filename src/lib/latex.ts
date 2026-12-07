@@ -5,8 +5,10 @@
  * `tan^-1`, `∠A = 600`, `dy/dx` — usually without `$…$` around them. KaTeX
  * (through remark-math) only renders what is delimited, so this module wraps
  * every maths-looking run in `$…$` and rewrites the plain notation (`^2`,
- * `sqrt(…)`, `*`, `√`, `π`, …) into real LaTeX. Row-of-tuples matrices such as
- * `[(1, 0), (0, 1)]` become real row/column `bmatrix` blocks.
+ * `sqrt(…)`, `*`, `√`, `π`, …) into real LaTeX. The sheets write matrices in
+ * several ways — `[(1, 0), (0, 1)]`, `[[1, 2], [3, 4]]`, `[1 0; 0 1]`,
+ * `((a, b), (c, d))`, and determinants as `|(1, 2), (3, 4)|` — and every one
+ * becomes a real `bmatrix`, `pmatrix` or `vmatrix`.
  *
  * Anything that is not maths is left byte-for-byte alone: HTML, markdown
  * images and links, URLs, fenced/inline code, and text that is already
@@ -31,6 +33,9 @@ const STRONG_SIGNAL =
 const WEAK_SIGNAL = /[+\-*/%]/;
 
 const PLACEHOLDER = new RegExp(`${PROTECT_START}(\\d+)${PROTECT_END}`, "g");
+
+/** Present once a run has been turned into a real matrix environment. */
+const MATRIX_PATTERN = /\\begin\{[bpv]matrix\}/;
 
 function findClosingParen(text: string, open: number): number {
   let depth = 0;
@@ -94,11 +99,43 @@ function splitTopLevel(text: string, separator: string): string[] {
   return parts;
 }
 
+/** Bengali script means the brackets hold prose, not a matrix. */
+const BENGALI_LETTER = /[\u0980-\u09FF]/;
+
+/** A cell in a tuple/semicolon row: no prose, at least one letter or digit. */
+function isMatrixCell(cell: string): boolean {
+  const value = cell.trim();
+  return (
+    value.length > 0 &&
+    !BENGALI_LETTER.test(value) &&
+    /[\p{L}\p{N}]/u.test(value)
+  );
+}
+
+/** A bare token of a one-row matrix: `5`, `-2`, `x`, `xy`, `2x`, `A1`. */
+const SIMPLE_CELL = /^[+-]?(?:\d+(?:\.\d+)?|\d+[A-Za-z]+|[A-Za-z]{1,2}\d{0,2})$/;
+
+type MatrixDelimiter = "b" | "p" | "v";
+
 /**
- * The sheets write matrices as rows of tuples: `[(1, 0), (0, 1)]`.
- * `[1, 2; 3, 4]` and `[1 2; 3 4]` are accepted too.
+ * Turns the inside of a matrix bracket into LaTeX, or null when it is not one.
+ *
+ * The imported sheets use several shapes:
+ *  - rows of tuples: `[(1, 0), (0, 1)]`, `((a, b), (c, d))`
+ *  - rows of brackets: `[[1, 2], [3, 4]]`
+ *  - semicolon rows: `[1 0; 0 1]`, `[15; 4]`
+ *  - one space-separated row: `[x y]`, `[5 7]`
+ *  - a column of fractions: `[(7)/(5), (8)/(5)]`
+ *
+ * `determinant` is stricter on purpose: `|x|`, `|A|` and prose such as
+ * `|K= -2.93V; Ag+|` must stay untouched, so a determinant needs at least two
+ * rows and, in the semicolon form, at least two columns.
  */
-function matrixFromInner(inner: string): string | null {
+function matrixFromInner(
+  inner: string,
+  delimiter: MatrixDelimiter,
+  determinant = false,
+): string | null {
   const trimmed = inner.trim();
   if (!trimmed) return null;
 
@@ -109,72 +146,186 @@ function matrixFromInner(inner: string): string | null {
 
     for (const row of semicolonRows) {
       const byComma = splitTopLevel(row, ",");
-      if (byComma.length > 1) {
-        rows.push(byComma);
-        continue;
-      }
-
-      const cells = row.trim().replace(/\s+/g, " ").split(" ");
-      if (!cells.every((cell) => /^-?[\w.]+$/.test(cell))) return null;
+      const cells =
+        byComma.length > 1
+          ? byComma.map((cell) => cell.trim())
+          : row.trim().split(/\s+/);
+      if (!cells.every(isMatrixCell)) return null;
       rows.push(cells);
     }
 
     const columns = rows[0]?.length ?? 0;
-    if (columns < 2 || !rows.every((row) => row.length === columns)) {
-      return null;
-    }
+    if (rows.some((row) => row.length !== columns)) return null;
+    if (determinant && columns < 2) return null;
+    if (rows.length * columns < 2) return null;
 
-    return buildMatrix(rows);
+    return buildMatrix(rows, delimiter);
   }
 
-  // Tuple rows, the notation used by every imported matrix question.
   const groups = splitTopLevel(trimmed, ",");
-  if (groups.length < 2) return null;
 
-  const rows: string[][] = [];
+  // Rows of tuples, the notation used by most imported matrix questions.
+  const tupleRows: string[][] = [];
+  let allTuples = groups.length > 0;
   for (const group of groups) {
     const cell = group.trim();
-    if (!cell.startsWith("(") || !cell.endsWith(")")) return null;
-    if (findMatching(cell, 0, "(", ")") !== cell.length - 1) return null;
+    if (!cell.startsWith("(") || !cell.endsWith(")")) {
+      allTuples = false;
+      break;
+    }
+    if (findMatching(cell, 0, "(", ")") !== cell.length - 1) {
+      allTuples = false;
+      break;
+    }
 
-    rows.push(splitTopLevel(cell.slice(1, -1), ","));
+    const cells = splitTopLevel(cell.slice(1, -1), ",").map((part) =>
+      part.trim(),
+    );
+    if (!cells.every(isMatrixCell)) {
+      allTuples = false;
+      break;
+    }
+    tupleRows.push(cells);
+  }
+  if (allTuples) {
+    const columns = tupleRows[0]?.length ?? 0;
+    if (tupleRows.some((row) => row.length !== columns)) return null;
+    if (tupleRows.length * columns < 2) return null;
+    if (determinant && tupleRows.length < 2) return null;
+    return buildMatrix(tupleRows, delimiter);
   }
 
-  const columns = rows[0]?.length ?? 0;
-  if (columns < 1 || !rows.every((row) => row.length === columns)) {
-    return null;
+  // Rows of brackets: `[[1, 2], [3, 4]]`, including `[[x], [y]]`.
+  const bracketRows: string[][] = [];
+  let allBrackets = groups.length > 0;
+  for (const group of groups) {
+    const cell = group.trim();
+    if (!cell.startsWith("[") || !cell.endsWith("]")) {
+      allBrackets = false;
+      break;
+    }
+    if (findMatching(cell, 0, "[", "]") !== cell.length - 1) {
+      allBrackets = false;
+      break;
+    }
+
+    const cells = splitTopLevel(cell.slice(1, -1), ",").map((part) =>
+      part.trim(),
+    );
+    if (!cells.every(isMatrixCell)) {
+      allBrackets = false;
+      break;
+    }
+    bracketRows.push(cells);
+  }
+  if (allBrackets) {
+    const columns = bracketRows[0]?.length ?? 0;
+    if (bracketRows.some((row) => row.length !== columns)) return null;
+    if (bracketRows.length * columns < 2) return null;
+    if (determinant && bracketRows.length < 2) return null;
+    return buildMatrix(bracketRows, delimiter);
   }
 
-  return buildMatrix(rows);
+  // A column of fractions typed around their bar: `[(7)/(5), (8)/(5)]`.
+  if (!determinant && groups.length > 1) {
+    const fractions = groups.map((group) =>
+      group.trim().match(/^\((.+)\)\s*\/\s*\((.+)\)$/),
+    );
+    if (fractions.every((match) => match)) {
+      return buildMatrix(
+        fractions.map((match) => [
+          `\\frac{${match?.[1] ?? ""}}{${match?.[2] ?? ""}}`,
+        ]),
+        delimiter,
+      );
+    }
+  }
+
+  // A single space-separated row: `[x y]`, `[5 7]`.
+  if (!determinant) {
+    const cells = trimmed.split(/\s+/);
+    if (cells.length > 1 && cells.every((cell) => SIMPLE_CELL.test(cell))) {
+      return buildMatrix([cells], delimiter);
+    }
+  }
+
+  return null;
 }
 
-function buildMatrix(rows: readonly string[][]): string {
+function buildMatrix(
+  rows: readonly string[][],
+  delimiter: MatrixDelimiter,
+): string {
   const body = rows
     .map((row) => row.map((cell) => cell.trim()).join(" & "))
     .join(" \\\\ ");
-  return `\\begin{bmatrix}${body}\\end{bmatrix}`;
+  return `\\begin{${delimiter}matrix}${body}\\end{${delimiter}matrix}`;
 }
 
-/** Rewrites every `[…]` that holds a matrix into a real `bmatrix`. */
+/**
+ * Rewrites `[…]` and `((…))` blocks that hold a matrix into a real `bmatrix`
+ * or `pmatrix`.
+ */
 function replaceMatrices(text: string): string {
   let out = "";
   let index = 0;
 
   while (index < text.length) {
-    if (text[index] !== "[") {
+    const opener = text[index];
+    const isSquare = opener === "[";
+    const isRound = opener === "(" && text[index + 1] === "(";
+    if (!isSquare && !isRound) {
+      out += opener;
+      index++;
+      continue;
+    }
+
+    const close = isSquare
+      ? findMatching(text, index, "[", "]")
+      : findMatching(text, index, "(", ")");
+    if (close < 0) {
+      out += opener;
+      index++;
+      continue;
+    }
+
+    const matrix = matrixFromInner(
+      text.slice(index + 1, close),
+      isSquare ? "b" : "p",
+    );
+    if (!matrix) {
+      out += opener;
+      index++;
+      continue;
+    }
+
+    out += matrix;
+    index = close + 1;
+  }
+
+  return out;
+}
+
+/** Rewrites every `|…|` span that holds a determinant into a `vmatrix`. */
+function replaceDeterminants(text: string): string {
+  let out = "";
+  let index = 0;
+
+  while (index < text.length) {
+    if (text[index] !== "|" || (index > 0 && text[index - 1] === "\\")) {
       out += text[index];
       index++;
       continue;
     }
 
-    const close = findMatching(text, index, "[", "]");
+    const close = text.indexOf("|", index + 1);
     if (close < 0) {
       out += text[index];
       index++;
       continue;
     }
 
-    const matrix = matrixFromInner(text.slice(index + 1, close));
+    const matrix = matrixFromInner(text.slice(index + 1, close), "v", true);
     if (!matrix) {
       out += text[index];
       index++;
@@ -261,8 +412,9 @@ function replaceFrac(text: string): string {
 
 /** Turns one plain-text maths run into LaTeX (without the `$` delimiters). */
 function toLatex(raw: string): string {
-  // Matrices first: `[(1, 0), (0, 1)]` becomes a real row/column bmatrix.
+  // Matrices and determinants first: their cells still look like plain text.
   let text = replaceMatrices(raw);
+  text = replaceDeterminants(text);
 
   // Calls next, so their arguments still look like plain text.
   text = replaceRootCall(text);
@@ -451,14 +603,20 @@ export function normalizeMath(text: string): string {
 
     const hasLetter = /[A-Za-z]/.test(core);
     const hasDigit = /\d/.test(core);
-    if (!hasLetter && !hasDigit) return raw;
 
-    const isMath =
-      STRONG_SIGNAL.test(core) ||
-      (WEAK_SIGNAL.test(core) && hasLetter && hasDigit);
-    if (!isMath) return raw;
+    // Matrices and determinants are maths even when every cell is a number,
+    // e.g. `[4 2 7; 0 9 3]` or `|(1,2),(3,4)|`.
+    const latex = toLatex(core);
+    if (!MATRIX_PATTERN.test(latex)) {
+      if (!hasLetter && !hasDigit) return raw;
 
-    return `${lead}${leadPunct}$${toLatex(core)}$${trailPunct}${trail}`;
+      const isMath =
+        STRONG_SIGNAL.test(core) ||
+        (WEAK_SIGNAL.test(core) && hasLetter && hasDigit);
+      if (!isMath) return raw;
+    }
+
+    return `${lead}${leadPunct}$${latex}$${trailPunct}${trail}`;
   });
 
   return out.replace(
